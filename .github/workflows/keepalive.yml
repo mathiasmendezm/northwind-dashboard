@@ -1,24 +1,68 @@
 name: Keep-alive
 
-# Streamlit Community Cloud puts an app to sleep after a stretch of no
-# visitors — the next person to open the link sees a "wake this app up"
-# screen instead of the dashboard. Pinging it regularly keeps it from ever
-# going idle long enough to trigger that.
+# Streamlit Community Cloud puts an app to sleep after a stretch with no
+# visitors. The old version of this job pinged the app with curl every 12
+# hours, and the app still fell asleep for two reasons:
+#   1. A curl request doesn't count as a visit: the app only sees a viewer
+#      when a browser opens it and starts a live session.
+#   2. GitHub often runs scheduled jobs hours late (one gap was ~19.6 h),
+#      so a 12-hour schedule left gaps longer than the sleep timer.
+# This job opens the app in a real headless browser every 3 hours and, if
+# the app is already asleep, clicks the "wake it back up" button.
 
 on:
   schedule:
-    - cron: "0 */12 * * *"  # every 12 hours
+    - cron: "23 */3 * * *"  # every 3 hours, off the hour (top-of-hour runs get delayed more)
   workflow_dispatch:         # lets you trigger it manually from the Actions tab
 
+permissions:
+  contents: read
+  actions: write             # lets the last step re-enable this schedule
+
 jobs:
-  ping:
+  visit:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      APP_URL: https://northwind-dashboard-82q7dco7ckuydu5tfaqwh9.streamlit.app/
     steps:
-      - name: Ping the live demo
-        # -L follows the app's session redirects; -c enables curl's cookie
-        # jar so those redirects don't loop forever (Streamlit sets a
-        # session cookie on each hop and expects it echoed back).
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install a headless browser
         run: |
-          curl -sS -L -c /tmp/cookies.txt --max-redirs 10 \
-            -o /dev/null -w "HTTP %{http_code}\n" \
-            "https://northwind-dashboard-82q7dco7ckuydu5tfaqwh9.streamlit.app/"
+          pip install playwright==1.48.0
+          python -m playwright install --with-deps chromium
+
+      - name: Open the app and wake it if it's asleep
+        shell: python
+        run: |
+          import os, re
+          from playwright.sync_api import sync_playwright
+
+          url = os.environ["APP_URL"]
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              page = browser.new_page()
+              page.goto(url, wait_until="domcontentloaded", timeout=120_000)
+              page.wait_for_timeout(15_000)
+              wake = page.get_by_role("button", name=re.compile("get this app back up", re.I))
+              if wake.count() > 0:
+                  print("The app was asleep: clicking the wake-up button")
+                  wake.first.click()
+                  page.wait_for_timeout(120_000)  # give it time to boot
+              else:
+                  print("The app was awake")
+                  page.wait_for_timeout(30_000)   # stay long enough to count as a visit
+              print("Page title:", page.title())
+              browser.close()
+
+      - name: Keep GitHub from pausing this schedule
+        # GitHub disables scheduled workflows in public repos after 60 days
+        # without commits. Re-enabling the workflow on every run is meant to
+        # reset that timer; if GitHub still pauses it, re-enable it once from
+        # the Actions tab.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/keepalive.yml/enable"
